@@ -136,7 +136,11 @@ private:
     void DevRefresh(bool git);
     void BtRefresh();
     void StartCopyText();
+    void ToolsOpen();
     void ToolsRefresh();
+    void ReadModes();
+    static bool PageShown(int p);          // the standard edition has no Dev and Claude pages
+    static const std::vector<int>& Toggles();  // settings shown in this edition
     void ClipAction(int a);
     void GitHubPoll();
     bool Focusing() const;

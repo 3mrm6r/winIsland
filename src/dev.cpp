@@ -391,7 +391,7 @@ std::wstring StopServer(const DevServer& s) {
     bool shellParent = lp.empty();
     for (const wchar_t* sh : {L"cmd.exe", L"powershell.exe", L"pwsh.exe", L"bash.exe", L"wsl.exe", L"windowsterminal.exe", L"openconsole.exe",
                               L"conhost.exe", L"code.exe", L"devenv.exe", L"explorer.exe", L"services.exe", L"svchost.exe", L"claude.exe",
-                              L"winisland.exe", L"rider64.exe", L"idea64.exe", L"studio64.exe"})
+                              L"winisland.exe", L"winisland-dev.exe", L"rider64.exe", L"idea64.exe", L"studio64.exe"})
         if (lp == sh) shellParent = true;
     for (int i = 0; i < 12; ++i) {  // did something start it again?
         Sleep(250);

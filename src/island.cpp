@@ -95,8 +95,12 @@ static D2D1_COLOR_F UsageColor(double pct) {
     return pct >= 85 ? col::Red : pct >= 60 ? col::Orange : col::Green;
 }
 
+// On only if the entry starts this edition (turning it on replaces the other edition's entry)
 static bool StartupEnabled() {
-    return RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"WinIsland", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    wchar_t v[1024] = {};
+    DWORD cb = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"WinIsland", RRF_RT_REG_SZ, nullptr, v, &cb) != ERROR_SUCCESS) return false;
+    return _wcsicmp(v, (L"\"" + ExePath() + L"\"").c_str()) == 0;
 }
 
 static void SetStartup(bool on) {
@@ -106,6 +110,11 @@ static void SetStartup(bool on) {
     } else {
         RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, L"WinIsland");
     }
+}
+
+// Developer settings only exist in the dev edition
+static bool ToggleShown(int t, std::initializer_list<int> devOnly) {
+    return kDev || std::find(devOnly.begin(), devOnly.end(), t) == devOnly.end();
 }
 
 static size_t SelfMemoryBytes() {
@@ -164,13 +173,15 @@ bool Island::Create(HINSTANCE hi) {
     audio_.Init(hwnd_);
     radios_.Start(hwnd_, &worker_);
     privacy_.Init();
-    claude_.Init(hwnd_);
-    claude_.ScanAsync();
-    hooks_ = Claude::HooksInstalled();
-    statusLine_ = Claude::StatusLineState();
-    if (hooks_ && statusLine_ == 0) {  // connected before plan limits existed: add the status line too
-        std::wstring err;
-        if (Claude::SetHooks(true, err)) statusLine_ = Claude::StatusLineState();
+    if constexpr (kDev) {
+        claude_.Init(hwnd_);
+        claude_.ScanAsync();
+        hooks_ = Claude::HooksInstalled();
+        statusLine_ = Claude::StatusLineState();
+        if (hooks_ && statusLine_ == 0) {  // connected before plan limits existed: add the status line too
+            std::wstring err;
+            if (Claude::SetHooks(true, err)) statusLine_ = Claude::StatusLineState();
+        }
     }
     brightness_ = Brightness::Get();
     Battery b = Battery::Read();
@@ -201,11 +212,13 @@ bool Island::Create(HINSTANCE hi) {
     AddClipboardFormatListener(hwnd_);
     if (RegisterHotKey(hwnd_, 2, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, 'T')) ocrHotkey_ = L"Win+Shift+T";
     else if (RegisterHotKey(hwnd_, 2, MOD_WIN | MOD_ALT | MOD_NOREPEAT, 'T')) ocrHotkey_ = L"Win+Alt+T";
-    SetTimer(hwnd_, TM_SERVERS, 8000, nullptr);
-    ScanServers();
-    DevRefresh(true);  // learn your projects (for GitHub CI) in the background
-    terminalAlerts_ = tools::TerminalAlertsInstalled();
-    SetTimer(hwnd_, TM_GITHUB, 20000, nullptr);
+    if constexpr (kDev) {
+        SetTimer(hwnd_, TM_SERVERS, 8000, nullptr);
+        ScanServers();
+        DevRefresh(true);  // learn your projects (for GitHub CI) in the background
+        terminalAlerts_ = tools::TerminalAlertsInstalled();
+        SetTimer(hwnd_, TM_GITHUB, 20000, nullptr);
+    }
     powerMode_ = dev::GetPowerMode();
     darkMode_ = dev::IsDarkMode();
     asus_ = tools::AsusAvailable();
@@ -462,7 +475,7 @@ float Island::PageHeight(int page) {
             return 216.f + rows * 42.f + (hooks_ ? 12.f : 50.f);
         }
         case PTimer: return 280;
-        case PTools: return 390;
+        case PTools: return kDev ? 390.f : 172.f;
         case PDev: {
             size_t ns, np;
             {
@@ -474,8 +487,27 @@ float Island::PageHeight(int page) {
             float h = 52.f + 18 + srows * 40.f + 8 + 18 + std::max<size_t>(np, 1) * 42.f - 6 + 12;
             return std::min(h, kMaxH - 4);
         }
-        default: return 52.f + ((TG_Count + 1) / 2) * 40.f + 4 + 28 + 14;
+        default: return 52.f + (((int)Toggles().size() + 1) / 2) * 40.f + 4 + 28 + 14;
     }
+}
+
+bool Island::PageShown(int p) { return p >= 0 && p < PageCount && (kDev || (p != PDev && p != PClaude)); }
+
+const std::vector<int>& Island::Toggles() {
+    static const std::vector<int> list = [] {
+        std::vector<int> v;
+        for (int t = 0; t < TG_Count; ++t)
+            if (ToggleShown(t, {TG_ServerAlerts, TG_Terminal, TG_GitHub, TG_ClaudeDone, TG_ClaudeHooks})) v.push_back(t);
+        return v;
+    }();
+    return list;
+}
+
+// Windows power mode and dark mode can change outside the island
+void Island::ReadModes() {
+    powerMode_ = dev::GetPowerMode();
+    darkMode_ = dev::IsDarkMode();
+    if (cfg_.s.perfMode < 0) perfMode_ = powerMode_;
 }
 
 void Island::SetState(St s) {
@@ -484,15 +516,15 @@ void Island::SetState(St s) {
     backdrop_.SetInterval(s == St::Collapsed ? 150 : 60);
     if (s == St::Expanded) {
         KillTimer(hwnd_, TM_TRIM);
-        if (page_ == PClaude) {
+        if (kDev && page_ == PClaude) {
             claude_.Ack();
             claudeView_ = claude_.View();
             claude_.ScanAsync();
         }
-        if (page_ == PHome) { SampleStats(true); BtRefresh(); }
+        if (page_ == PHome) { SampleStats(true); BtRefresh(); ReadModes(); }
         if (page_ == PApps) EnsureIcons();
         if (page_ == PDev) DevRefresh(true);
-        if (page_ == PTools) { clip_ = tools::AnalyzeClipboard(); ToolsRefresh(); }
+        if (page_ == PTools) ToolsOpen();
     }
     if (s == St::Peek) SampleStats(false);
     if (s == St::Collapsed) {
@@ -596,7 +628,8 @@ void Island::UpdateTimers() {
 }
 
 // Dev page data: servers are cheap to list; git status runs git, so it is refreshed less often.
-void Island::DevRefresh(bool git) {
+void Island::DevRefresh([[maybe_unused]] bool git) {
+#ifdef WINISLAND_DEV
     if (devBusy_.exchange(true)) return;
     std::vector<std::wstring> claudeDirs;
     for (auto& s : claudeView_.sessions)
@@ -677,6 +710,7 @@ void Island::DevRefresh(bool git) {
         devBusy_ = false;
         PostMessageW(h, WM_APP_DEV, 0, 0);
     }).detach();
+#endif
 }
 
 // Copy text from a screenshot: open the Windows snipping overlay; when the snip lands on the clipboard,
@@ -689,6 +723,7 @@ void Island::StartCopyText() {
 
 // Background check for newly started dev servers (cheap: one TCP table read)
 void Island::ScanServers() {
+#ifdef WINISLAND_DEV
     if (scanBusy_.exchange(true)) return;
     HWND h = hwnd_;
     std::thread([this, h] {
@@ -696,11 +731,30 @@ void Island::ScanServers() {
         scanBusy_ = false;
         if (!PostMessageW(h, WM_APP_SERVERS, 0, (LPARAM)list)) delete list;
     }).detach();
+#endif
 }
 
-// Tools page data: Android devices / emulators (adb), Flutter project, battery health. Runs off the UI thread.
+void Island::ToolsOpen() {
+    if constexpr (kDev) clip_ = tools::AnalyzeClipboard();
+    ToolsRefresh();
+}
+
+// Tools page data: battery health, and in the dev edition Android devices / emulators (adb) and the Flutter
+// project. Runs off the UI thread.
 void Island::ToolsRefresh() {
     if (toolsBusy_.exchange(true)) return;
+#ifndef WINISLAND_DEV
+    HWND hw = hwnd_;
+    std::thread([this, hw] {
+        auto bh = tools::ReadBatteryHealth();
+        {
+            std::lock_guard lk(devMx_);
+            health_ = bh;
+        }
+        toolsBusy_ = false;
+        PostMessageW(hw, WM_APP_DEV, 0, 0);
+    }).detach();
+#else
     std::vector<std::wstring> dirs;
     {
         std::lock_guard lk(devMx_);
@@ -729,8 +783,10 @@ void Island::ToolsRefresh() {
         toolsBusy_ = false;
         PostMessageW(h, WM_APP_DEV, 0, 0);
     }).detach();
+#endif
 }
 
+#ifdef WINISLAND_DEV
 void Island::ClipAction(int a) {
     std::wstring out, sum, msg;
     bool ok = true;
@@ -750,6 +806,7 @@ void Island::ClipAction(int a) {
     dev::CopyText(hwnd_, out);
     Status(L"✓ " + msg);
 }
+#endif
 
 // Silent / Balanced / Performance / Turbo = Windows power mode + the ASUS fan & power profile (Armoury Crate modes)
 void Island::SetPerfMode(int m) {
@@ -782,6 +839,7 @@ void Island::SetFocus(bool on) {
 // GitHub Actions: latest run per project (public repos via the API, private via the GitHub CLI), plus
 // GitHub notifications when the CLI is signed in. Polls every 3 minutes, every 45 s while a run is in progress.
 void Island::GitHubPoll() {
+#ifdef WINISLAND_DEV
     if (!cfg_.s.githubAlerts || ghBusy_.exchange(true)) return;
     std::vector<std::pair<std::wstring, std::wstring>> repos;
     {
@@ -797,6 +855,7 @@ void Island::GitHubPoll() {
         ghBusy_ = false;
         if (!PostMessageW(h, WM_APP_GITHUB, 0, (LPARAM)res)) delete res;
     }).detach();
+#endif
 }
 
 // Test helper: everything a test needs to check a click's effect, plus every clickable area
@@ -811,6 +870,7 @@ void Island::WriteState(const std::wstring& path) {
     using json::Value;
     Value v = Value::MakeObject();
     v["state"] = Value::MakeString(states[(int)st_]);
+    v["dev"] = Value::MakeBool(kDev);
     v["page"] = Value::MakeNumber(page_);
     v["kind"] = Value::MakeNumber(kind_);
     v["mini"] = Value::MakeBool(cfg_.s.mini);
@@ -1229,12 +1289,14 @@ void Island::DrawPeek(float ox, float oy) {
         DrawRobot(ox + 34, oy + 34, 1.35f);
         g_.Text(NowTime(), R(ox + 66, oy + 9, ox + 240, oy + 37), Font::Big, col::Text);
         std::wstring sub = tRunning_ ? L"Timer · " + Mmss(TimerRemain()) : NowDate();
+#ifdef WINISLAND_DEV
         ClaudeLimits lim = claude_.Limits();
         if (!tRunning_ && lim.five >= 0 && lim.fiveReset > ClaudeNowUnix()) {
             wchar_t b[48];
             swprintf_s(b, L"  ·  Claude %.0f%%", lim.five);
             sub += b;
         }
+#endif
         g_.Text(sub, R(ox + 66, oy + 37, ox + 280, oy + 54), Font::Small, tRunning_ ? col::Orange : pal_.sub);
         DrawBattery(ox + w - 18, oy + 32);
     }
@@ -1285,9 +1347,13 @@ void Island::DrawExpanded(int page, float ox, float oy) {
     g_.Text(NowDate(), R(ox + 24, oy + 29, ox + 150, oy + 44), Font::Small, pal_.sub);
 
     const wchar_t icons[PageCount] = {glyph::Home, glyph::Apps, glyph::Code, glyph::Tools, 0, glyph::Timer, glyph::Settings};
-    const float tw = 34, gap = 4, x0 = ox + kExpW / 2 - (PageCount * tw + (PageCount - 1) * gap) / 2;
+    int shown = 0, slot = 0;
+    for (int p = 0; p < PageCount; ++p) shown += PageShown(p);
+    const float tw = 34, gap = 4, x0 = ox + kExpW / 2 - (shown * tw + (shown - 1) * gap) / 2;
     for (int p = 0; p < PageCount; ++p) {
-        D2D1_RECT_F r = R(x0 + p * (tw + gap), oy + 12, x0 + p * (tw + gap) + tw, oy + 40);
+        if (!PageShown(p)) continue;
+        const float tx = x0 + slot++ * (tw + gap);
+        D2D1_RECT_F r = R(tx, oy + 12, tx + tw, oy + 40);
         if (p == page) g_.FillRRect(r, 11, pal_.card2);
         else if (Hot(H_Tab, p)) g_.FillRRect(r, 11, pal_.card);
         float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
@@ -1301,8 +1367,10 @@ void Island::DrawExpanded(int page, float ox, float oy) {
     switch (page) {
         case PHome: DrawHome(ox, oy); break;
         case PApps: DrawApps(ox, oy); break;
+#ifdef WINISLAND_DEV
         case PClaude: DrawClaude(ox, oy); break;
         case PDev: DrawDev(ox, oy); break;
+#endif
         case PTools: DrawTools(ox, oy); break;
         case PTimer: DrawTimer(ox, oy); break;
         default: DrawSettings(ox, oy); break;
@@ -1756,21 +1824,14 @@ void Island::DrawDev(float ox, float oy) {
     }
 }
 
-// Tools: Flutter & Android, clipboard converters, responsive preview, laptop (battery, recording, focus)
+// Tools: laptop (battery, recording, focus), and in the dev edition Flutter & Android, clipboard converters
+// and the responsive preview
 void Island::DrawTools(float ox, float oy) {
     const float xl = ox + 16, xr = ox + kExpW - 16;
-    std::vector<tools::AndroidDevice> devs;
-    std::vector<std::wstring> avds;
-    std::wstring fdir;
     tools::BatteryHealth bh;
-    std::vector<DevServer> sv;
     {
         std::lock_guard lk(devMx_);
-        devs = devices_;
-        avds = avds_;
-        fdir = flutterDir_;
         bh = health_;
-        sv = servers_;
     }
     auto chip = [&](D2D1_RECT_F r, const std::wstring& text, int id, int arg, bool enabled, D2D1_COLOR_F accent) {
         bool hot = enabled && Hot(id, arg);
@@ -1779,8 +1840,20 @@ void Island::DrawTools(float ox, float oy) {
         if (enabled) AddHit(r, id, arg);
     };
 
-    // ---- Flutter & Android
     float y = oy + 52;
+#ifdef WINISLAND_DEV
+    std::vector<tools::AndroidDevice> devs;
+    std::vector<std::wstring> avds;
+    std::wstring fdir;
+    std::vector<DevServer> sv;
+    {
+        std::lock_guard lk(devMx_);
+        devs = devices_;
+        avds = avds_;
+        fdir = flutterDir_;
+        sv = servers_;
+    }
+    // ---- Flutter & Android
     g_.Text(L"Flutter & Android", R(xl, y, xl + 200, y + 16), Font::Small, pal_.sub);
     std::wstring proj = fdir.empty() ? L"no Flutter project open" : L"project: " + fdir.substr(fdir.find_last_of(L'\\') + 1);
     g_.Text(proj, R(xl + 200, y, xr, y + 16), Font::Small, pal_.dim, Align::Right);
@@ -1846,6 +1919,9 @@ void Island::DrawTools(float ox, float oy) {
                                    : L"Responsive preview of localhost:" + std::to_wstring(sv[0].port) + L"  (phone · tablet · laptop)";
     chip(R(xl, y, xr, y + 34), prev, H_Preview, 0, !sv.empty(), col::Teal);
     y += 44;
+#else
+    if (!status_.empty() && GetTickCount64() < statusUntil_) g_.Text(status_, R(xl + 60, y, xr - 138, y + 16), Font::Small, col::Green, Align::Right);
+#endif
 
     // ---- laptop
     g_.Text(L"Laptop", R(xl, y, xl + 120, y + 16), Font::Small, pal_.sub);
@@ -1951,11 +2027,18 @@ void Island::DrawSettings(float ox, float oy) {
     const float xl = ox + 16, xr = ox + kExpW - 16, cw = (xr - xl - 12) / 2;
     static const wchar_t* labels[TG_Count] = {
         L"Liquid glass", L"Now playing when closed", L"Music visualizer", L"Replace volume popup",
-        L"Volume & brightness popup", L"Hide in fullscreen apps", L"Mic & camera dots", L"Battery alerts", L"Download alerts", L"Message alerts", L"Dev server alerts", L"Terminal command alerts", L"GitHub CI alerts",
-        L"Claude finished alerts", L"Connect Claude Code", L"Start with Windows", L"Follow active monitor", L"Peek on hover",
+        L"Volume & brightness popup", L"Hide in fullscreen apps", L"Mic & camera dots", L"Battery alerts", L"Download alerts", L"Message alerts",
+#ifdef WINISLAND_DEV
+        L"Dev server alerts", L"Terminal command alerts", L"GitHub CI alerts", L"Claude finished alerts", L"Connect Claude Code",
+#else
+        L"", L"", L"", L"", L"",  // developer settings, not shown in this edition
+#endif
+        L"Start with Windows", L"Follow active monitor", L"Peek on hover",
     };
-    for (int i = 0; i < TG_Count; ++i) {
-        float x = xl + (i % 2) * (cw + 12), y = oy + 52 + (i / 2) * 40;
+    const int count = (int)Toggles().size();
+    for (int k = 0; k < count; ++k) {
+        const int i = Toggles()[k];
+        float x = xl + (k % 2) * (cw + 12), y = oy + 52 + (k / 2) * 40;
         D2D1_RECT_F r = R(x, y, x + cw, y + 34);
         Card(r, 12, Hot(H_Toggle, i));
         g_.Text(labels[i], R(x + 12, y, x + cw - 54, y + 34), Font::Body, col::Text);
@@ -1965,7 +2048,7 @@ void Island::DrawSettings(float ox, float oy) {
         g_.FillCircle(on ? sw.right - 10 : sw.left + 10, y + 17, 8, col::White);
         AddHit(r, H_Toggle, i);
     }
-    float y = oy + 52 + ((TG_Count + 1) / 2) * 40 + 4;
+    float y = oy + 52 + ((count + 1) / 2) * 40.f + 4;
     std::wstring info;
     if (!status_.empty() && GetTickCount64() < statusUntil_) info = status_;
     else {
@@ -1974,7 +2057,7 @@ void Island::DrawSettings(float ox, float oy) {
         const wchar_t* msg = ns == NotificationReader::Allowed ? L"messages on"
                            : ns == NotificationReader::Denied ? L"messages need permission"
                            : ns == NotificationReader::NoIdentity ? L"messages need setup" : L"messages…";
-        swprintf_s(b, L"WinIsland 2.4  ·  %.1f MB RAM  ·  %s  ·  %s", SelfMemoryBytes() / 1048576.0,
+        swprintf_s(b, L"%s  ·  %.0f MB  ·  %s  ·  %s", kAppTitle, SelfMemoryBytes() / 1048576.0,
                    hotkeyText_.empty() ? L"no hotkey" : hotkeyText_.c_str(), msg);
         info = b;
     }
@@ -2261,6 +2344,7 @@ void Island::OnRight(float x, float y) {
         if (c == 1) apps::Launch(shelf_[j].target);
         else if (c == 2) apps::ShowInFolder(shelf_[j].target);
         else if (c == 3) { shelf_.erase(shelf_.begin() + j); SaveItems(); Retarget(); }
+#ifdef WINISLAND_DEV
     } else if (h && h->id == H_Server) {
         DevServer s;
         {
@@ -2305,15 +2389,21 @@ void Island::OnRight(float x, float y) {
         else if (c == 3) apps::Launch(pr.path);
         else if (c == 4) dev::CopyText(hwnd_, pr.path);
         else if (c == 5) dev::OpenUrl(gh);
+#endif
     } else if (InRect(box_, x, y)) {
-        int c = Menu({{1, L"Open WinIsland"}, {2, L"Settings"}, {4, L"Open Claude"}, {0, nullptr},
-                      {5, cfg_.s.mini ? L"Restore island  (double right-click)" : L"Minimize to drop  (double right-click)"},
+        const wchar_t* mini = cfg_.s.mini ? L"Restore island  (double right-click)" : L"Minimize to drop  (double right-click)";
+#ifdef WINISLAND_DEV
+        int c = Menu({{1, L"Open WinIsland"}, {2, L"Settings"}, {4, L"Open Claude"}, {0, nullptr}, {5, mini},
                       {6, L"Reset position"}, {0, nullptr}, {3, L"Quit WinIsland"}});
+        if (c == 4) Claude::OpenApp();
+#else
+        int c = Menu({{1, L"Open WinIsland"}, {2, L"Settings"}, {0, nullptr}, {5, mini},
+                      {6, L"Reset position"}, {0, nullptr}, {3, L"Quit WinIsland"}});
+#endif
         if (c == 5) ToggleMini();
         else if (c == 6) ResetPosition();
         if (c == 1) SetState(St::Expanded);
         else if (c == 2) { page_ = PSettings; SetState(St::Expanded); }
-        else if (c == 4) Claude::OpenApp();
         else if (c == 3) DestroyWindow(hwnd_);
     }
     if (!hovering_ && (st_ == St::Peek || st_ == St::Expanded)) SetTimer(hwnd_, TM_LEAVE, 600, nullptr);
@@ -2419,20 +2509,21 @@ void Island::Activate(int id, int arg) {
     switch (id) {
         case H_Tab:
             page_ = arg;
-            if (arg == PClaude) {
+            if (kDev && arg == PClaude) {
                 claude_.Ack();
                 claudeView_ = claude_.View();
                 claude_.ScanAsync();
             }
-            if (arg == PHome) { SampleStats(true); BtRefresh(); }
+            if (arg == PHome) { SampleStats(true); BtRefresh(); ReadModes(); }
             if (arg == PApps) EnsureIcons();
             if (arg == PDev) { devScroll_ = 0; DevRefresh(true); }
-            if (arg == PTools) { clip_ = tools::AnalyzeClipboard(); ToolsRefresh(); }
+            if (arg == PTools) ToolsOpen();
             Retarget();
             UpdateTimers();
             break;
         case H_MediaPrev: media_.Prev(); break;
         case H_CopyText: StartCopyText(); break;
+#ifdef WINISLAND_DEV
         case H_ServerStop: {
             DevServer sv;
             {
@@ -2484,10 +2575,12 @@ void Island::Activate(int id, int arg) {
             break;
         }
         case H_ClipAction: ClipAction(arg); break;
+#endif
         case H_ChargeLimit: tools::OpenChargeLimitSettings(); SetState(St::Collapsed); break;
         case H_Record: SetState(St::Collapsed); SetTimer(hwnd_, TM_SNIP + 1000, 300, nullptr); break;
         case H_Focus: SetFocus(!focus_); break;
         case H_ResetPos: ResetPosition(); break;
+#ifdef WINISLAND_DEV
         case H_CiOpen: {
             std::wstring url, repo;
             {
@@ -2497,7 +2590,9 @@ void Island::Activate(int id, int arg) {
             if (auto it = ci_.find(repo); it != ci_.end() && !it->second.url.empty()) dev::OpenUrl(it->second.url);
             break;
         }
+#endif
         case H_MediaNext: NextTrack(); break;
+#ifdef WINISLAND_DEV
         case H_Server: {
             int port = 0;
             {
@@ -2517,6 +2612,7 @@ void Island::Activate(int id, int arg) {
             else if (!pr.path.empty()) { dev::OpenInEditor(pr.path); SetState(St::Collapsed); }
             break;
         }
+#endif
         case H_PowerMode: SetPerfMode(arg); break;
         case H_ChargeSet:
             tools::AsusChargeLimit(arg);
@@ -2570,6 +2666,7 @@ void Island::Activate(int id, int arg) {
             if (arg < (int)shelf_.size()) apps::Launch(shelf_[arg].target);
             break;
         case H_ShelfClear: shelf_.clear(); SaveItems(); Retarget(); break;
+#ifdef WINISLAND_DEV
         case H_ClaudeConnect: SetToggle(TG_ClaudeHooks, true); break;
         case H_OpenClaude:
             if (arg >= 10) {  // limit cards: open the usage page (exact limits + reset times)
@@ -2580,6 +2677,7 @@ void Island::Activate(int id, int arg) {
             }
             SetState(St::Collapsed);
             break;
+#endif
         case H_TimerMode:
             if (tMode_ != arg) {
                 tMode_ = arg;
@@ -2613,11 +2711,15 @@ void Island::Activate(int id, int arg) {
         case H_Toggle: SetToggle(arg, !GetToggle(arg)); break;
         case H_Quit: DestroyWindow(hwnd_); break;
         case H_NotifyBody:
+#ifdef WINISLAND_DEV
             if (nKind_ == N_Claude || nKind_ == N_ClaudeDone) {
                 claude_.Ack();
                 Claude::OpenApp();
                 SetState(St::Collapsed);
-            } else if (nKind_ == N_Timer) {
+                break;
+            }
+#endif
+            if (nKind_ == N_Timer) {
                 page_ = PTimer;
                 SetState(St::Expanded);
             } else if (nKind_ == N_Message) {
@@ -2912,6 +3014,7 @@ void Island::SetToggle(int t, bool v) {
             else if (v && notices_.GetState() == NotificationReader::Denied) { Status(L"Allow WinIsland under Notifications access"); dev::OpenUrl(L"ms-settings:privacy-notifications"); }
             break;
         case TG_ServerAlerts: s.serverAlerts = v; break;
+#ifdef WINISLAND_DEV
         case TG_Terminal: {
             std::wstring err;
             if (tools::SetTerminalAlerts(v, err)) {
@@ -2935,6 +3038,7 @@ void Island::SetToggle(int t, bool v) {
             }
             break;
         }
+#endif
         case TG_Startup: SetStartup(v); break;
         case TG_Follow: s.followActive = v; Place(); break;
         case TG_Peek: s.peekOnHover = v; break;
@@ -3154,7 +3258,7 @@ LRESULT Island::Proc(UINT m, WPARAM wp, LPARAM lp) {
                     Invalidate();
                     break;
                 case TM_STATS: SampleStats(true); break;
-                case TM_CLAUDE: claude_.ScanAsync(); break;
+                case TM_CLAUDE: if (kDev) claude_.ScanAsync(); break;
                 case TM_PEEK:
                     KillTimer(hwnd_, TM_PEEK);
                     if (hovering_ && st_ == St::Collapsed) SetState(St::Peek);
@@ -3189,12 +3293,14 @@ LRESULT Island::Proc(UINT m, WPARAM wp, LPARAM lp) {
                     if (rPending_) { rPending_ = false; OnRight(rPendingPt_.x, rPendingPt_.y); }
                     break;
                 case TM_TOOLS: ToolsRefresh(); break;
+#ifdef WINISLAND_DEV
                 case TM_GITHUB: {
                     bool running = std::any_of(ci_.begin(), ci_.end(), [](auto& kv) { return kv.second.running; });
                     SetTimer(hwnd_, TM_GITHUB, running ? 45000 : (tools::HasGh() ? 90000 : 180000), nullptr);
                     GitHubPoll();
                     break;
                 }
+#endif
                 case TM_SNIP + 1000: KillTimer(hwnd_, TM_SNIP + 1000); tools::StartScreenRecording(); break;
                 case 99: KillTimer(hwnd_, 99); PerfStep(); break;
                 case TM_DEV: {
@@ -3242,6 +3348,7 @@ LRESULT Island::Proc(UINT m, WPARAM wp, LPARAM lp) {
             if (st_ == St::Expanded && page_ == PDev) Retarget();
             else Invalidate();
             return 0;
+#ifdef WINISLAND_DEV
         case WM_APP_SERVERS: {
             std::unique_ptr<std::vector<DevServer>> list((std::vector<DevServer>*)lp);
             std::set<int> ports;
@@ -3296,6 +3403,7 @@ LRESULT Island::Proc(UINT m, WPARAM wp, LPARAM lp) {
             Invalidate();
             return 0;
         }
+#endif
         case WM_APP_NOTICE: {
             AppNotice n;
             bool any = false;
@@ -3313,7 +3421,7 @@ LRESULT Island::Proc(UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CLIPBOARDUPDATE:
-            if (st_ == St::Expanded && page_ == PTools) { clip_ = tools::AnalyzeClipboard(); Invalidate(); }
+            if (kDev && st_ == St::Expanded && page_ == PTools) { clip_ = tools::AnalyzeClipboard(); Invalidate(); }
             if (ocrPending_ && GetTickCount64() - ocrPending_ < 120000 && ocr::HasImageOnClipboard()) {
                 ocrPending_ = 0;
                 auto* px = new std::vector<uint32_t>();
@@ -3396,7 +3504,9 @@ LRESULT Island::Proc(UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_COPYDATA: {
             auto* cds = (COPYDATASTRUCT*)lp;
-            if (cds->dwData == kCopyDataHook && cds->lpData) {
+            // Claude Code may still be connected from the dev edition; this edition ignores its events
+            if (!kDev && (cds->dwData == kCopyDataHook || cds->dwData == kCopyDataStatus)) return TRUE;
+            if (kDev && cds->dwData == kCopyDataHook && cds->lpData) {
                 std::string payload((const char*)cds->lpData, cds->cbData);
                 ClaudeAlert a = claude_.OnHook(payload);
                 claudeView_ = claude_.View();
@@ -3456,7 +3566,7 @@ LRESULT Island::Proc(UINT m, WPARAM wp, LPARAM lp) {
                 MessageBeep(MB_ICONINFORMATION);
                 return TRUE;
             }
-            if (cds->dwData == kCopyDataStatus && cds->lpData) {
+            if (kDev && cds->dwData == kCopyDataStatus && cds->lpData) {
                 claude_.OnStatus(std::string((const char*)cds->lpData, cds->cbData));
                 Invalidate();
                 return TRUE;
@@ -3476,7 +3586,7 @@ LRESULT Island::Proc(UINT m, WPARAM wp, LPARAM lp) {
             if (cds->dwData == kCopyDataShow) {
                 if (cds->cbData == sizeof(int) && cds->lpData) {
                     int p = *(const int*)cds->lpData;
-                    if (p >= 0 && p < PageCount) page_ = p;
+                    if (PageShown(p)) page_ = p;
                 }
                 if (st_ == St::Expanded) Activate(H_Tab, page_);
                 SetState(St::Expanded);

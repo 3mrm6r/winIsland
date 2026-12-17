@@ -44,6 +44,17 @@ enum : UINT {
     WM_APP_STATUS,              // background task result text (lParam = new std::wstring*)
 };
 
+// Two editions are built from this source (see build.ps1):
+//   WinIsland-dev.exe  everything (WINISLAND_DEV defined)
+//   WinIsland.exe      without the developer features: Dev page, Claude Code, developer tools and alerts
+#ifdef WINISLAND_DEV
+constexpr bool kDev = true;
+constexpr wchar_t kAppTitle[] = L"WinIsland Dev 1.1";
+#else
+constexpr bool kDev = false;
+constexpr wchar_t kAppTitle[] = L"WinIsland 1.1";
+#endif
+
 constexpr wchar_t kWindowClass[] = L"WinIslandWnd";
 constexpr ULONG_PTR kCopyDataHook = 0xC1A0DE;
 constexpr ULONG_PTR kCopyDataShow = 0x5110;

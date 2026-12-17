@@ -75,6 +75,7 @@ struct Media::Impl {
         subs.clear();
         try {
             for (auto const& s : mgr.GetSessions()) {
+                if (!s) continue;
                 Sub sub;
                 sub.a = s.MediaPropertiesChanged(auto_revoke, [this](auto&&, auto&&) { propsDirty = true; RequestRefresh(); });
                 sub.b = s.PlaybackInfoChanged(auto_revoke, [this](auto&&, auto&&) { RequestRefresh(); });
@@ -100,7 +101,9 @@ struct Media::Impl {
     bool DecodeArt(winrt::Windows::Storage::Streams::IRandomAccessStreamReference const& ref) {
         if (!ref) return false;
         try {
-            auto stream = ref.OpenReadAsync().get();
+            auto open = ref.OpenReadAsync();
+            auto stream = open ? open.get() : nullptr;
+            if (!stream) return false;
             ComPtr<IStream> is;
             if (FAILED(CreateStreamOverRandomAccessStream(winrt::get_unknown(stream), IID_PPV_ARGS(&is)))) return false;
             if (!wic && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))))
@@ -177,6 +180,7 @@ struct Media::Impl {
                 Session pick{nullptr};
                 auto sessions = mgr.GetSessions();
                 for (auto const& s : sessions) {
+                    if (!s) continue;
                     auto pi = s.GetPlaybackInfo();
                     if (pi && pi.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
                         pick = s;
@@ -186,14 +190,18 @@ struct Media::Impl {
                 if (!pick) pick = mgr.GetCurrentSession();
                 if (!pick && sessions.Size() > 0) pick = sessions.GetAt(0);
                 cur = pick;
-                if (pick) {
-                    auto pi = pick.GetPlaybackInfo();
+                // Windows returns null objects while a player is closing, and using one is an access violation
+                // that catch (...) does not stop. Check each before use.
+                auto pi = pick ? pick.GetPlaybackInfo() : nullptr;
+                auto op = pi ? pick.TryGetMediaPropertiesAsync() : nullptr;
+                auto props = op ? op.get() : nullptr;
+                if (props) {
                     mi.playing = pi.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-                    auto c = pi.Controls();
-                    mi.canNext = c.IsNextEnabled();
-                    mi.canPrev = c.IsPreviousEnabled();
-                    mi.canSeek = c.IsPlaybackPositionEnabled();
-                    auto props = pick.TryGetMediaPropertiesAsync().get();
+                    if (auto c = pi.Controls()) {
+                        mi.canNext = c.IsNextEnabled();
+                        mi.canPrev = c.IsPreviousEnabled();
+                        mi.canSeek = c.IsPlaybackPositionEnabled();
+                    }
                     mi.title = props.Title().c_str();
                     mi.artist = props.Artist().c_str();
                     if (mi.artist.empty()) mi.artist = props.AlbumArtist().c_str();
@@ -201,9 +209,9 @@ struct Media::Impl {
                     mi.app = FriendlyApp(mi.aumid);
                     mi.has = !mi.title.empty();
                     auto tl = pick.GetTimelineProperties();
-                    double dur = std::chrono::duration<double>(tl.EndTime() - tl.StartTime()).count();
-                    double pos = std::chrono::duration<double>(tl.Position() - tl.StartTime()).count();
-                    if (mi.playing) {
+                    double dur = tl ? std::chrono::duration<double>(tl.EndTime() - tl.StartTime()).count() : 0;
+                    double pos = tl ? std::chrono::duration<double>(tl.Position() - tl.StartTime()).count() : 0;
+                    if (mi.playing && tl) {
                         double since = std::chrono::duration<double>(winrt::clock::now() - tl.LastUpdatedTime()).count();
                         if (since > 0 && since < 3600) pos += since;
                     }
@@ -288,10 +296,11 @@ void Media::Prev() {
     im->w->Post([im] {
         try {
             if (!im->cur) return;
-            auto c = im->cur.GetPlaybackInfo().Controls();
+            auto pi = im->cur.GetPlaybackInfo();
+            auto c = pi ? pi.Controls() : nullptr;
             bool ok = false;
-            if (c.IsPreviousEnabled()) ok = im->cur.TrySkipPreviousAsync().get();
-            if (!ok && c.IsPlaybackPositionEnabled()) ok = im->cur.TryChangePlaybackPositionAsync(0).get();
+            if (c && c.IsPreviousEnabled()) ok = im->cur.TrySkipPreviousAsync().get();
+            if (!ok && c && c.IsPlaybackPositionEnabled()) ok = im->cur.TryChangePlaybackPositionAsync(0).get();
             if (!ok) im->cur.TrySkipPreviousAsync().get();
         } catch (...) {}
         im->RequestRefresh();
