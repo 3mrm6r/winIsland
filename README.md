@@ -213,4 +213,4 @@ Everything stays on your PC, with one exception:
 Notification text is only shown, never stored. Claude usage **(dev)** is read from local files.
 
 ## License
-Add a license of your choice before publishing (MIT is common for tools like this).
+[MIT](LICENSE). You can use, change and share it, as long as you keep the copyright notice.
